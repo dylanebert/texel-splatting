@@ -1,2 +1,2 @@
 stage: 3
-finding: src/splat.ts:738-744, 877, 1636-1639: the previous-frame visibility margin is not sufficient to preserve the reference image during fast turns. In the matched Metal A/B (ab-count.json, 13ab9e0 has an empty tree diff against 5ee9678), turn-4 changes 267,568 pixels vs 7,394 base-vs-base and turn-8 changes 926,589 vs 6,567. At turn-8 the eye's lit-read count increases from 127,332 to 388,104 while grid/previous lit reads fall. Zero stale reads does not establish image preservation: the gate drops contributions before they can be read, exposing the eye fallback instead. This fails the fast-turn requirement in notes/backmap.md:56.
+clean
