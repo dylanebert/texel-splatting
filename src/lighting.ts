@@ -18,6 +18,62 @@ export function computeFaceMask(fwdX: number, fwdY: number, fwdZ: number, thresh
     return mask;
 }
 
+function clipHalfPlane(poly: number[][], k0: number, kx: number, ky: number): number[][] {
+    const out: number[][] = [];
+    for (let i = 0; i < poly.length; i++) {
+        const [px, py] = poly[i];
+        const [qx, qy] = poly[(i + 1) % poly.length];
+        const gp = k0 + kx * px + ky * py;
+        const gq = k0 + kx * qx + ky * qy;
+        if (gp >= 0) out.push(poly[i]);
+        if (gp >= 0 !== gq >= 0) {
+            const t = gp / (gp - gq);
+            out.push([px + t * (qx - px), py + t * (qy - py)]);
+        }
+    }
+    return out;
+}
+
+// Faces whose directions the view frustum (widened by `margin`) reaches, as bits like computeFaceMask.
+// Directions in view are fwd + x·right + y·up within |x| ≤ tx, |y| ≤ ty; a face is reached when that
+// rectangle, clipped by the face's four bounding planes, is not empty.
+export function computeViewFaceMask(viewProj: Float32Array, margin: number): number {
+    const unit = (r: number) => {
+        const v = [viewProj[r], viewProj[4 + r], viewProj[8 + r]];
+        const l = Math.hypot(v[0], v[1], v[2]);
+        return [v[0] / l, v[1] / l, v[2] / l, l];
+    };
+    const right = unit(0);
+    const up = unit(1);
+    const fwd = unit(3);
+    const tx = ((1 + margin) * fwd[3]) / right[3];
+    const ty = ((1 + margin) * fwd[3]) / up[3];
+    let mask = 0;
+    for (let face = 0; face < 6; face++) {
+        const a = face >> 1;
+        const s = face & 1 ? -1 : 1;
+        let poly = [
+            [-tx, -ty],
+            [tx, -ty],
+            [tx, ty],
+            [-tx, ty],
+        ];
+        for (let b = 0; b < 3; b++) {
+            if (b === a) continue;
+            for (const t of [1, -1]) {
+                poly = clipHalfPlane(
+                    poly,
+                    s * fwd[a] - t * fwd[b],
+                    s * right[a] - t * right[b],
+                    s * up[a] - t * up[b],
+                );
+            }
+        }
+        if (poly.length > 0) mask |= 1 << face;
+    }
+    return mask;
+}
+
 export function cubePerspective(near: number, far: number): Float32Array {
     const out = new Float32Array(16);
     const f = 1 / Math.tan(Math.PI / 4);

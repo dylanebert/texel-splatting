@@ -7,6 +7,7 @@ import {
     SLICE_TARGETS,
     STONE_COLOR_WGSL,
     computeFaceMask,
+    computeViewFaceMask,
     cubePerspective,
     extractFrustumPlanes,
     aabbInFrustum,
@@ -39,7 +40,17 @@ const FACE_TEXELS = PROBE_SIZE * PROBE_SIZE;
 
 const DEG = Math.PI / 180;
 const GRID_CULL_COS = Math.cos(103 * DEG);
-const EYE_CULL_COS = Math.cos(98 * DEG);
+
+// A texel is lit only if its world point lies in the camera's view, widened in clip space by
+// |x|, |y| <= w * (1 + MARGIN) + SLACK. The eye is lit and drawn in the same frame, so its margin covers
+// only the splat's footprint; the grid and previous probes are drawn one frame after they are lit
+// during a crossfade, so theirs covers one frame of turn (0.13 rad, 4 rad/s at 30 fps) and travel.
+// A texel outside is marked unlit (alpha 0) and never drawn, so a faster turn shows the eye there
+// instead of a stale texel.
+const EYE_MARGIN = 0.05;
+const EYE_SLACK = 0.05;
+const GRID_MARGIN = 0.5;
+const GRID_SLACK = 0.25;
 
 
 const PROBE_PARAMS_WGSL = /* wgsl */ `
@@ -556,7 +567,7 @@ fn octEncode(n: vec3<f32>) -> vec2<f32> {
     // --- Lighting compute (18 layers) ---
 
     const lightingParamsBuffer = device.createBuffer({
-        size: 128,
+        size: 176,
         usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -569,6 +580,7 @@ struct LightingParams {
     origin1: vec3f, faceMask1: u32,
     origin2: vec3f, faceMask2: u32,
     activeProbes: u32, pointLightCount: u32, _pad1: u32, _pad2: u32,
+    viewProj: mat4x4f,
 }`;
 
     const lightingShader = device.createShaderModule({
@@ -627,6 +639,12 @@ struct LightingParams {
                 }
             }
 
+            fn inView(p: vec4f, margin: f32, slack: f32) -> bool {
+                let c = lp.viewProj * p;
+                let lim = c.w * (1.0 + margin) + slack;
+                return c.w > -slack && abs(c.x) <= lim && abs(c.y) <= lim;
+            }
+
             const OUTLINE_NORMAL_THRESH: f32 = 0.7;
             const OUTLINE_DARKEN: f32 = 1.0;
             const OUTLINE_HIGHLIGHT: f32 = 1.0;
@@ -679,6 +697,8 @@ struct LightingParams {
                 }
 
                 if ((faceMask & (1u << face)) == 0u) {
+                    // A masked eye face is out of view; the background reads the eye only in view.
+                    if (probeIdx == 0u) { return; }
                     let uv_u = (f32(gid.x) + 0.5) / f32(size);
                     let uv_v = (f32(gid.y) + 0.5) / f32(size);
                     let dir = faceUVtoDir(face, uv_u, uv_v);
@@ -695,6 +715,7 @@ struct LightingParams {
                 let dir = faceUVtoDir(face, uv_u, uv_v);
 
                 if (radial >= 0.999) {
+                    if (probeIdx == 0u && !inView(vec4f(dir, 0.0), ${EYE_MARGIN}, 0.0)) { return; }
                     let skyColor = posterize(sampleSky(dir));
                     textureStore(cubeLitTex, vec2u(gid.x, gid.y), gid.z, vec4f(skyColor, 1.0));
                     return;
@@ -714,6 +735,14 @@ struct LightingParams {
                 let absDir = abs(dir);
                 let maxComp = max(absDir.x, max(absDir.y, absDir.z));
                 let worldPos = origin + dir * (chebyshev / maxComp);
+
+                let isEye = probeIdx == 0u;
+                let margin = select(${GRID_MARGIN}, ${EYE_MARGIN}, isEye);
+                let slack = select(${GRID_SLACK}, ${EYE_SLACK}, isEye);
+                if (!inView(vec4f(worldPos, 1.0), margin, slack)) {
+                    textureStore(cubeLitTex, vec2u(gid.x, gid.y), gid.z, vec4f(0.0));
+                    return;
+                }
 
                 var color = computeLighting(worldPos, normal, albedo, lp.sunDir, lp.shadowFade, lp.sunColor, lp.ambient, emissive, lp.pointLightCount);
 
@@ -820,6 +849,7 @@ struct LightingParams {
             @group(0) @binding(1) var<storage, read_write> vis: array<u32>;
             @group(0) @binding(2) var<storage, read_write> indirectArgs: array<atomic<u32>>;
             @group(0) @binding(3) var<uniform> params: ProbeParams;
+            @group(0) @binding(4) var probeLit: texture_2d_array<f32>;
 
             const FACE_TEXELS: u32 = ${FACE_TEXELS}u;
             const PROBE_SIZE_C: u32 = ${PROBE_SIZE}u;
@@ -845,6 +875,7 @@ struct LightingParams {
                 let py = texelIdx / PROBE_SIZE_C;
                 let radial = textureLoad(probeRadial, vec2<u32>(px, py), slot, 0).r;
                 if (radial >= 0.999) { return; }
+                if (textureLoad(probeLit, vec2<u32>(px, py), slot, 0).a == 0.0) { return; }
 
                 let idx = atomicAdd(&indirectArgs[1u], 1u);
                 vis[idx] = slot * FACE_TEXELS + texelIdx;
@@ -862,6 +893,11 @@ struct LightingParams {
             { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
             { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
             { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+            {
+                binding: 4,
+                visibility: GPUShaderStage.COMPUTE,
+                texture: { sampleType: "float", viewDimension: "2d-array" },
+            },
         ],
     });
 
@@ -877,6 +913,7 @@ struct LightingParams {
             { binding: 1, resource: { buffer: visibilityBuffer } },
             { binding: 2, resource: { buffer: indirectArgsBuffer } },
             { binding: 3, resource: { buffer: probeParamsBuffer } },
+            { binding: 4, resource: arrayViews.lit },
         ],
     });
 
@@ -1378,8 +1415,10 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
     const ts = createTransitionState();
     const probeData = new Float32Array(32);
     const indirectData = new Uint32Array([6, 0, 0, 0]);
-    const lightingParamsData = new Float32Array(32);
+    const lightingParamsData = new Float32Array(44);
     let probeFrame = 0;
+    // Faces each probe had in its mask when last lit; a face that entered the mask since is not drawn.
+    const litMasks = [0, 0, 0];
 
     function getActiveProbes(frame: number, crossfading: boolean): number {
         const eye = 1 << PROBE_EYE;
@@ -1399,7 +1438,7 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
             if (result.triggered) probeFrame = 0;
             const activeProbes = getActiveProbes(probeFrame, crossfading);
 
-            const eyeMask = computeFaceMask(fx, fy, fz, EYE_CULL_COS);
+            const eyeMask = computeViewFaceMask(viewProj, EYE_MARGIN);
             const gridMask = computeFaceMask(fx, fy, fz, GRID_CULL_COS);
             const prevMask = crossfading ? gridMask : 0;
 
@@ -1563,6 +1602,7 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
             new Uint32Array(lightingParamsData.buffer)[23] = prevMask;
             new Uint32Array(lightingParamsData.buffer)[24] = activeProbes;
             new Uint32Array(lightingParamsData.buffer)[25] = params.pointLightCount;
+            lightingParamsData.set(viewProj, 28);
             device.queue.writeBuffer(lightingParamsBuffer, 0, lightingParamsData);
 
             const computePass = encoder.beginComputePass();
@@ -1593,9 +1633,11 @@ fn dirToFaceUVf(dir: vec3f) -> vec3f {
             probeData[17] = FAR;
             probeData[20] = NEAR;
             probeData[21] = FAR;
+            const masks = [eyeMask, gridMask, prevMask];
+            for (let p = 0; p < 3; p++) if (activeProbes & (1 << p)) litMasks[p] = masks[p];
             probeData[24] = eyeMask;
-            probeData[25] = gridMask;
-            probeData[26] = prevMask;
+            probeData[25] = gridMask & litMasks[PROBE_GRID];
+            probeData[26] = prevMask & litMasks[PROBE_PREV];
             probeData[28] = 0; // mode 0
             probeData[29] = fadeT;
             device.queue.writeBuffer(probeParamsBuffer, 0, probeData);
