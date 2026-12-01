@@ -17,7 +17,7 @@ Try it [live](https://dylanebert.com/texel-splatting). Requires [WebGPU](https:/
 
 ### Run locally
 
-Install [Bun](https://bun.sh), then:
+Install [Bun 1.4.3 or newer](https://bun.sh), then:
 
 ```bash
 git clone https://github.com/dylanebert/texel-splatting.git
@@ -27,6 +27,8 @@ bun dev
 ```
 
 Opens at `localhost:3000`.
+
+Type-check the source and demo with `bun run check`.
 
 ## Structure
 
